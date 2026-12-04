@@ -101,6 +101,7 @@ class RerankWorkflowRequest:
     top_k: int = 5
     commit_state: bool = True
     slate_id: str | None = None
+    pinned_taxonomy_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,9 @@ class SlateIssuanceOutcome:
     impressions_written: int
     quota_slots_consumed: dict[str, int]
     committed: bool
+    taxonomy_version: str = "legacy"
+    taxonomy_fingerprint: str = ""
+    input_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -130,6 +134,9 @@ class SlateIssuanceOutcome:
             "impressions_written": self.impressions_written,
             "quota_slots_consumed": dict(self.quota_slots_consumed),
             "committed": self.committed,
+            "taxonomy_version": self.taxonomy_version,
+            "taxonomy_fingerprint": self.taxonomy_fingerprint,
+            "input_fingerprint": self.input_fingerprint,
         }
 
 

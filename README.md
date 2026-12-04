@@ -14,7 +14,7 @@
 
 项目包含 7 个物理隔离的业务子包（无循环依赖，跨模块仅通过公开 `contracts` / `service` 衔接）：
 
-1. `skill_graph_aligner`：技能分类图谱对齐与严格时间截断的历史 IDF 权重估计
+1. `skill_graph_aligner`：技能分类图谱对齐、严格时间截断的历史 IDF 权重估计与多版本时态口径（同义词合并、改名映射、版本内容指纹）
 2. `mutual_interest_scorer`：求职者投递 × 招聘方回复双边概率温度校准与 OOD 行业/岗位拒识
 3. `salary_city_guard`：薪资区间、经验年限（左闭右开 `[low, high)`）与城市通勤距离硬过滤
 4. `exposure_fatigue_decay`：基于 SQLite WAL 的求职者重复曝光指数衰减、同雇主溢出与冷却窗追踪
@@ -38,6 +38,13 @@ PYTHONPATH=src python3 -m job_bilateral_rerank.cli demo
 
 # 退化边界场景（±450 极端 logit、OOD 未知行业岗位、左闭右开边界、零合格集合）
 PYTHONPATH=src python3 -m job_bilateral_rerank.cli degraded
+
+# 技能口径升级场景（同义合并只计一次、旧投递不回溯、推荐单版本钉住、漂移拦截、幂等重放）
+PYTHONPATH=src python3 -m job_bilateral_rerank.cli taxonomy-upgrade
+
+# 查看冻结的口径版本指纹与跨推荐单口径核账
+PYTHONPATH=src python3 -m job_bilateral_rerank.cli --policy configs/bilateral_policy_versioned.json taxonomy-versions
+PYTHONPATH=src python3 -m job_bilateral_rerank.cli --policy configs/bilateral_policy_versioned.json taxonomy-audit
 ```
 
 ### 3. 启动 HTTP JSON 服务
@@ -63,6 +70,9 @@ docker compose up --build
 | `GET` | `/api/quota` | 查询冷启岗位保量曝光账本余额与达成率 |
 | `POST` | `/api/quota` | 按最大余数法分配并落盘守恒整数曝光预算 |
 | `GET` | `/api/reconcile` | 核对推荐单审计记录、曝光表与冷启配额账本一致性 |
+| `GET` | `/api/taxonomy/versions` | 列出冻结的技能口径版本与 SHA-256 内容指纹 |
+| `GET` | `/api/taxonomy/audit` | 跨推荐单口径核账（版本钉住、指纹漂移、同岗位多口径排序依据） |
+| `GET` | `/api/slates` | 列出已签发推荐单及其钉住的口径版本与输入指纹 |
 
 ## 文档索引
 

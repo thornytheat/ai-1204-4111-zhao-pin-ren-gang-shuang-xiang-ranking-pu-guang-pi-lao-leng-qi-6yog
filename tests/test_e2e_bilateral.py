@@ -21,6 +21,11 @@ def _load_sample(name: str) -> dict:
     return json.loads((root / "sample_data" / name).read_text(encoding="utf-8"))
 
 
+VERSIONED_POLICY = str(
+    Path(__file__).resolve().parents[1] / "configs" / "bilateral_policy_versioned.json"
+)
+
+
 class TestEndToEndBilateral(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -147,6 +152,101 @@ class TestEndToEndBilateral(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+
+class TestTaxonomyUpgradeEndToEnd(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self._tmpdir.name) / "taxonomy.sqlite3")
+        self.service = MatchOutcomeLedgerService.from_paths(self.db_path, VERSIONED_POLICY)
+        self.scenario = _load_sample("taxonomy_upgrade_scenario.json")
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def _rerank_body(self, ts: float, slate_id: str, pinned: str | None = None) -> bytes:
+        payload = {
+            "candidate": self.scenario["candidate"],
+            "jobs": self.scenario["jobs"],
+            "application_history": self.scenario["application_history"],
+            "reference_ts": ts,
+            "top_k": 5,
+            "commit_state": True,
+            "slate_id": slate_id,
+        }
+        if pinned is not None:
+            payload["pinned_taxonomy_version"] = pinned
+        return json.dumps(payload).encode("utf-8")
+
+    def test_cli_taxonomy_upgrade_reconciles_and_locks_calibers(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cli_main(["--policy", VERSIONED_POLICY, "taxonomy-upgrade"])
+        self.assertEqual(code, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["mode"], "taxonomy_upgrade")
+        self.assertTrue(payload["v2_rerun_identical"])
+        self.assertIsNotNone(payload["drift_guard_rejection"])
+        self.assertTrue(payload["reconciliation"]["consistent"])
+        self.assertTrue(payload["caliber_audit"]["consistent"])
+        self.assertEqual(
+            payload["v1_slate"]["taxonomy_version"], "taxonomy_2026_v1"
+        )
+        self.assertEqual(
+            payload["v2_slate"]["taxonomy_version"], "taxonomy_2026_v2"
+        )
+
+    def test_api_versioned_rerank_pins_caliber_and_audit_routes(self) -> None:
+        st, versions = handle_request(self.service, "GET", "/api/taxonomy/versions")
+        self.assertEqual(st, 200)
+        self.assertTrue(versions["is_versioned"])
+        self.assertEqual(versions["current_version"], "taxonomy_2026_v2")
+
+        v1_ts = float(self.scenario["v1_reference_ts"])
+        v2_ts = float(self.scenario["v2_reference_ts"])
+        st, v1_outcome = handle_request(
+            self.service, "POST", "/api/rerank", self._rerank_body(v1_ts, "api_slate_v1")
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(v1_outcome["taxonomy_version"], "taxonomy_2026_v1")
+
+        st, v2_outcome = handle_request(
+            self.service, "POST", "/api/rerank", self._rerank_body(v2_ts, "api_slate_v2")
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(v2_outcome["taxonomy_version"], "taxonomy_2026_v2")
+
+        # Idempotent replay returns 200 and writes no new impressions.
+        st, replay = handle_request(
+            self.service, "POST", "/api/rerank", self._rerank_body(v2_ts, "api_slate_v2")
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(replay["impressions_written"], 0)
+
+        # Caliber switch on an existing slate is a domain validation error (400).
+        st, drift = handle_request(
+            self.service,
+            "POST",
+            "/api/rerank",
+            self._rerank_body(v2_ts, "api_slate_v1", pinned="taxonomy_2026_v2"),
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(drift["error"], "domain_validation_error")
+
+        st, audit = handle_request(self.service, "GET", "/api/taxonomy/audit")
+        self.assertEqual(st, 200)
+        self.assertTrue(audit["consistent"])
+        self.assertEqual(audit["slot_caliber_drift_count"], 0)
+
+        st, slates = handle_request(self.service, "GET", "/api/slates")
+        self.assertEqual(st, 200)
+        versions_on_slates = {row["slate_id"]: row["taxonomy_version"] for row in slates["slates"]}
+        self.assertEqual(versions_on_slates["api_slate_v1"], "taxonomy_2026_v1")
+        self.assertEqual(versions_on_slates["api_slate_v2"], "taxonomy_2026_v2")
+
+        st, reconcile = handle_request(self.service, "GET", "/api/reconcile")
+        self.assertEqual(st, 200)
+        self.assertTrue(reconcile["consistent"])
 
 
 if __name__ == "__main__":

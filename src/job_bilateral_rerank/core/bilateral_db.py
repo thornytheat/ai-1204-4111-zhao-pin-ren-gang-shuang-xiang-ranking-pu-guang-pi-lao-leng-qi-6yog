@@ -74,7 +74,10 @@ SCHEMA_STATEMENTS = (
         eligible_count INTEGER NOT NULL,
         coldstart_slots_used INTEGER NOT NULL,
         ood_flagged_count INTEGER NOT NULL,
-        metrics_json TEXT NOT NULL
+        metrics_json TEXT NOT NULL,
+        taxonomy_version TEXT NOT NULL DEFAULT 'legacy',
+        taxonomy_fingerprint TEXT NOT NULL DEFAULT '',
+        input_fingerprint TEXT NOT NULL DEFAULT ''
     )
     """,
     """
@@ -88,6 +91,7 @@ SCHEMA_STATEMENTS = (
         fatigue_multiplier REAL NOT NULL,
         quota_boosted INTEGER NOT NULL,
         rrf_score REAL NOT NULL,
+        taxonomy_version TEXT NOT NULL DEFAULT 'legacy',
         FOREIGN KEY (slate_id) REFERENCES slate_issuances(slate_id)
     )
     """,
@@ -95,7 +99,29 @@ SCHEMA_STATEMENTS = (
     CREATE INDEX IF NOT EXISTS idx_slate_audits_slate
     ON slate_slot_audits (slate_id, rank_position)
     """,
+    """
+    CREATE TABLE IF NOT EXISTS taxonomy_version_registry (
+        version_id TEXT PRIMARY KEY,
+        effective_ts REAL NOT NULL,
+        content_fingerprint TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        registered_ts REAL NOT NULL
+    )
+    """,
 )
+
+# Additive, idempotent column migrations for databases created before caliber
+# versioning existed.  New tables already declare these columns.
+_LEGACY_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "slate_issuances": (
+        ("taxonomy_version", "TEXT NOT NULL DEFAULT 'legacy'"),
+        ("taxonomy_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+        ("input_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ),
+    "slate_slot_audits": (
+        ("taxonomy_version", "TEXT NOT NULL DEFAULT 'legacy'"),
+    ),
+}
 
 
 class BilateralDatabase:
@@ -130,6 +156,19 @@ class BilateralDatabase:
         with self.transaction() as conn:
             for stmt in SCHEMA_STATEMENTS:
                 conn.execute(stmt)
+            self._run_additive_migrations(conn)
+
+    @staticmethod
+    def _run_additive_migrations(conn: sqlite3.Connection) -> None:
+        """Backfill versioning columns on pre-existing databases (idempotent)."""
+        for table, columns in _LEGACY_COLUMN_MIGRATIONS.items():
+            existing = {
+                str(row["name"])
+                for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for column_name, column_ddl in columns:
+                if column_name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column_name} {column_ddl}")
 
     def journal_mode(self) -> str:
         with self.transaction() as conn:
@@ -143,6 +182,7 @@ class BilateralDatabase:
             "quota_allocation_runs",
             "slate_issuances",
             "slate_slot_audits",
+            "taxonomy_version_registry",
         )
         counts: dict[str, int] = {}
         with self.transaction() as conn:
@@ -187,8 +227,10 @@ def load_policy_config(policy_path: str | Path | None = None) -> dict[str, Any]:
         data = json.loads(resolved.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise PolicyConfigError(f"Failed to parse policy JSON {resolved}: {exc}") from exc
-    required_sections = ("taxonomy", "calibration", "eligibility", "fatigue", "quota", "rerank")
+    required_sections = ("calibration", "eligibility", "fatigue", "quota", "rerank")
     missing = [key for key in required_sections if key not in data]
+    if "taxonomy" not in data and "taxonomy_versions" not in data:
+        missing.append("taxonomy|taxonomy_versions")
     if missing:
         raise PolicyConfigError(f"Policy config missing required sections: {', '.join(missing)}")
     return data

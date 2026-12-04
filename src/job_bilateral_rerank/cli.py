@@ -198,6 +198,125 @@ def run_degraded_scenario(db_path: str | None = None, policy_path: str | None = 
                     candidate_file.unlink()
 
 
+def _versioned_policy_path() -> Path:
+    return _project_root() / "configs" / "bilateral_policy_versioned.json"
+
+
+def run_taxonomy_upgrade_scenario(db_path: str | None = None) -> dict[str, Any]:
+    """Demonstrate temporal skill-caliber governance across a v1 -> v2 upgrade.
+
+    Scenario guarantees exercised here:
+    * synonym merge counts two synonymous skills inside one delivery only once;
+    * pre-rename deliveries keep their v1 interpretation (no retroactive rewrite);
+    * slates issued before the upgrade stay locked on v1 after v2 goes live;
+    * the same job appears in both calibers with an explicit per-slate version tag;
+    * a same-batch re-run is byte-identical, while a caliber switch is rejected.
+    """
+    sample_path = _project_root() / "sample_data" / "taxonomy_upgrade_scenario.json"
+    data = _load_json_file(sample_path)
+    owns_temp = db_path is None
+    if owns_temp:
+        tmp = tempfile.NamedTemporaryFile(prefix="taxonomy_upgrade_", suffix=".sqlite3", delete=False)
+        tmp.close()
+        resolved_db = tmp.name
+    else:
+        resolved_db = db_path
+
+    try:
+        service = MatchOutcomeLedgerService.from_paths(resolved_db, str(_versioned_policy_path()))
+        jobs = tuple(JobCandidateListing.from_dict(item) for item in data["jobs"])
+        history = _parse_history(data.get("application_history") or [])
+        v1_ts = float(data["v1_reference_ts"])
+        v2_ts = float(data["v2_reference_ts"])
+        candidate = CandidateRequestSpec.from_dict(data["candidate"])
+
+        # 1. IDF snapshot split by contemporaneous caliber (temporal interpretation).
+        idf_snapshot_v2 = service.skill_service.build_versioned_idf_snapshot(history, v2_ts)
+
+        # 2. Issue a v1 slate BEFORE the new caliber is effective, then lock it.
+        v1_outcome = service.recommend_and_commit(
+            RerankWorkflowRequest(
+                candidate=candidate,
+                jobs=jobs,
+                reference_ts=v1_ts,
+                top_k=5,
+                commit_state=True,
+                slate_id="tax_upgrade_slate_v1",
+            ),
+            application_history=history,
+        )
+
+        # 3. After go-live, issue a v2 slate for the same candidate and same job pool.
+        v2_outcome = service.recommend_and_commit(
+            RerankWorkflowRequest(
+                candidate=candidate,
+                jobs=jobs,
+                reference_ts=v2_ts,
+                top_k=5,
+                commit_state=True,
+                slate_id="tax_upgrade_slate_v2",
+            ),
+            application_history=history,
+        )
+
+        # 4. Deterministic same-batch re-run of the v2 slate must be identical.
+        v2_rerun = service.recommend_and_commit(
+            RerankWorkflowRequest(
+                candidate=candidate,
+                jobs=jobs,
+                reference_ts=v2_ts,
+                top_k=5,
+                commit_state=True,
+                slate_id="tax_upgrade_slate_v2",
+            ),
+            application_history=history,
+        )
+
+        # 5. Attempting to re-issue the old v1 slate under v2 must be rejected.
+        drift_error: str | None = None
+        try:
+            service.recommend_and_commit(
+                RerankWorkflowRequest(
+                    candidate=candidate,
+                    jobs=jobs,
+                    reference_ts=v2_ts,
+                    top_k=5,
+                    commit_state=True,
+                    slate_id="tax_upgrade_slate_v1",
+                    pinned_taxonomy_version="taxonomy_2026_v2",
+                ),
+                application_history=history,
+            )
+        except Exception as exc:  # noqa: BLE001 - surfaced as an auditable string
+            drift_error = f"{type(exc).__name__}: {exc}"
+
+        reconciliation = service.reconcile_ledger()
+        caliber_audit = service.caliber_audit_report()
+        return {
+            "mode": "taxonomy_upgrade",
+            "journal_mode": service.db.journal_mode(),
+            "taxonomy_registry": service.list_taxonomy_versions(),
+            "idf_snapshot_at_v2": idf_snapshot_v2.to_dict(),
+            "v1_slate": v1_outcome.to_dict(),
+            "v2_slate": v2_outcome.to_dict(),
+            "v2_rerun_identical": (
+                v2_rerun.input_fingerprint == v2_outcome.input_fingerprint
+                and v2_rerun.taxonomy_fingerprint == v2_outcome.taxonomy_fingerprint
+                and [slot["job_id"] for slot in v2_rerun.slate["slots"]]
+                == [slot["job_id"] for slot in v2_outcome.slate["slots"]]
+            ),
+            "drift_guard_rejection": drift_error,
+            "reconciliation": reconciliation.to_dict(),
+            "caliber_audit": caliber_audit,
+        }
+    finally:
+        if owns_temp:
+            for suffix in ("", "-wal", "-shm"):
+                candidate_file = Path(f"{resolved_db}{suffix}")
+                if candidate_file.exists():
+                    candidate_file.unlink()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="job-bilateral-rerank",
@@ -214,6 +333,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rerank.add_argument("--input", required=True, help="JSON file with candidate, jobs, and optional history.")
     p_rerank.add_argument("--top-k", type=int, default=5)
     p_rerank.add_argument("--no-commit", action="store_true")
+    p_rerank.add_argument(
+        "--taxonomy-version",
+        default=None,
+        help="Pin an explicit taxonomy version_id; defaults to the version active at reference_ts.",
+    )
 
     p_exp = sub.add_parser("record-exposure", help="Record an exposure or feedback event into M4.")
     p_exp.add_argument("--candidate-id", required=True)
@@ -224,6 +348,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("quota-status", help="Inspect current cold-start employer quota ledger.")
     sub.add_parser("reconcile", help="Reconcile slate ledger, fatigue impressions, and quota balances.")
+    sub.add_parser(
+        "taxonomy-versions",
+        help="List frozen skill taxonomy caliber versions and their content fingerprints.",
+    )
+    sub.add_parser(
+        "taxonomy-audit",
+        help="Reconcile issued slates against their pinned taxonomy calibers.",
+    )
+    sub.add_parser(
+        "taxonomy-upgrade",
+        help="Run the skill caliber upgrade scenario (synonym merge, rename, slate pinning, drift guard).",
+    )
     return parser
 
 
@@ -238,6 +374,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "degraded":
         payload = run_degraded_scenario(db_path=args.db, policy_path=args.policy)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "taxonomy-upgrade":
+        payload = run_taxonomy_upgrade_scenario(db_path=args.db)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
@@ -258,6 +399,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reference_ts=ref_ts,
                 top_k=args.top_k,
                 commit_state=not args.no_commit,
+                pinned_taxonomy_version=args.taxonomy_version,
             ),
             application_history=history,
         )
@@ -284,6 +426,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "reconcile":
         report = service.reconcile_ledger()
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "taxonomy-versions":
+        print(
+            json.dumps(
+                {
+                    "current_version": service.skill_service.registry.current_version_id,
+                    "is_versioned": service.skill_service.is_versioned,
+                    "versions": service.list_taxonomy_versions(),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "taxonomy-audit":
+        print(json.dumps(service.caliber_audit_report(), ensure_ascii=False, indent=2))
         return 0
 
     return 1

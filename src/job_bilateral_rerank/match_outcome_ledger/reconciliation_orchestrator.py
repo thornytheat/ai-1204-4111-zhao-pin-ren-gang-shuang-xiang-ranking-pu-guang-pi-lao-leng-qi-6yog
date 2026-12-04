@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Iterable
+from typing import Any, Iterable
 
-from job_bilateral_rerank.core.bilateral_db import BilateralDatabase
+from job_bilateral_rerank.core.bilateral_db import BilateralDatabase, BilateralDomainError
 from job_bilateral_rerank.employer_quota_booster.service import EmployerQuotaBoosterService
 from job_bilateral_rerank.exposure_fatigue_decay.contracts import ExposureEventRecord
 from job_bilateral_rerank.exposure_fatigue_decay.service import ExposureFatigueDecayService
@@ -29,6 +29,15 @@ from job_bilateral_rerank.skill_graph_aligner.contracts import (
     SkillAlignmentQuery,
 )
 from job_bilateral_rerank.skill_graph_aligner.service import SkillGraphAlignerService
+from job_bilateral_rerank.skill_graph_aligner.versioned_taxonomy import VersionResolution
+
+
+class SlateCaliberDriftError(BilateralDomainError):
+    """Raised when a re-run of an existing slate would change its pinned caliber or inputs."""
+
+
+def _stable_json(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 class ReconciliationOrchestrator:
@@ -58,12 +67,132 @@ class ReconciliationOrchestrator:
         digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
         return f"slate_{digest}"
 
+    def _resolve_caliber(
+        self,
+        request: RerankWorkflowRequest,
+    ) -> tuple[str, str]:
+        """Return (version_id, fingerprint), honoring an explicit pin or temporal resolution."""
+        if request.pinned_taxonomy_version is not None:
+            version_id = request.pinned_taxonomy_version
+            fingerprint = self.skill_service.caliber_fingerprint(version_id)
+            return version_id, fingerprint
+        resolution: VersionResolution = self.skill_service.resolve_caliber(request.reference_ts)
+        return resolution.version_id, resolution.fingerprint
+
+    def _compute_input_fingerprint(
+        self,
+        request: RerankWorkflowRequest,
+        application_history: Iterable[HistoricalApplicationRecord],
+        taxonomy_version: str,
+    ) -> str:
+        """Hash every ranking input so a same-batch re-run cannot silently drift."""
+        cand = request.candidate
+        candidate_payload = {
+            "candidate_id": cand.candidate_id,
+            "skills": dict(sorted(cand.skills.items())),
+            "salary": [cand.expected_salary_min_k, cand.expected_salary_max_k],
+            "experience_years": cand.experience_years,
+            "city": cand.city,
+            "lat": cand.lat,
+            "lon": cand.lon,
+            "max_commute_km": cand.max_commute_km,
+            "accepts_relocation": cand.accepts_relocation,
+            "preferred_cities": list(cand.preferred_cities),
+        }
+        jobs_payload = [
+            {
+                "job_id": job.job_id,
+                "employer_id": job.employer_id,
+                "industry": job.industry,
+                "role_family": job.role_family,
+                "required_skills": list(job.required_skills),
+                "preferred_skills": list(job.preferred_skills),
+                "salary": [job.salary_min_k, job.salary_max_k],
+                "experience": [job.exp_min_years, job.exp_max_years],
+                "city": job.city,
+                "lat": job.lat,
+                "lon": job.lon,
+                "work_mode": job.work_mode,
+                "apply_logit": job.apply_logit,
+                "reply_logit": job.reply_logit,
+                "career_fit": job.career_fit,
+                "recruiter_responsiveness": job.recruiter_responsiveness,
+                "salary_attractiveness": job.salary_attractiveness,
+                "relevance_label": job.relevance_label,
+            }
+            for job in sorted(request.jobs, key=lambda j: j.job_id)
+        ]
+        history_payload = [
+            {
+                "application_id": record.application_id,
+                "candidate_id": record.candidate_id,
+                "job_id": record.job_id,
+                "skills_observed": list(record.skills_observed),
+                "event_ts": record.event_ts,
+                "outcome_positive": record.outcome_positive,
+            }
+            for record in sorted(application_history, key=lambda r: r.application_id)
+        ]
+        seed = _stable_json(
+            {
+                "taxonomy_version": taxonomy_version,
+                "reference_ts": request.reference_ts,
+                "top_k": request.top_k,
+                "candidate": candidate_payload,
+                "jobs": jobs_payload,
+                "application_history": history_payload,
+            }
+        )
+        return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+    def _guard_against_caliber_drift(
+        self,
+        slate_id: str,
+        taxonomy_version: str,
+        taxonomy_fingerprint: str,
+        input_fingerprint: str,
+    ) -> dict[str, Any] | None:
+        """Reject re-issuing an existing slate_id under a different caliber or changed inputs.
+
+        Returns the existing immutable issuance row when the re-run is byte-identical
+        (same caliber fingerprint AND same input fingerprint), enabling an idempotent
+        no-op replay that adds no impressions, consumes no quota, and drifts nothing.
+        """
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT slate_id, taxonomy_version, taxonomy_fingerprint, input_fingerprint,
+                       coldstart_slots_used
+                FROM slate_issuances
+                WHERE slate_id = ?
+                """,
+                (slate_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        mismatches: list[str] = []
+        if str(row["taxonomy_version"]) != taxonomy_version:
+            mismatches.append(
+                f"taxonomy_version {row['taxonomy_version']} -> {taxonomy_version}"
+            )
+        if str(row["taxonomy_fingerprint"]) != taxonomy_fingerprint:
+            mismatches.append("taxonomy content fingerprint differs")
+        if str(row["input_fingerprint"]) != input_fingerprint:
+            mismatches.append("ranking input fingerprint differs")
+        if mismatches:
+            raise SlateCaliberDriftError(
+                f"Re-run of slate '{slate_id}' would drift: {'; '.join(mismatches)}. "
+                "Issued slates are locked to their original caliber; issue a new slate_id instead."
+            )
+        return dict(row)
+
     def execute_and_record(
         self,
         request: RerankWorkflowRequest,
         application_history: Iterable[HistoricalApplicationRecord] = (),
     ) -> SlateIssuanceOutcome:
         """Run eligibility, skill alignment, bilateral scoring, fatigue/quota fusion, and WAL commit."""
+        history_list = list(application_history)
         cand = request.candidate
         cand_profile = CandidateEligibilityProfile(
             candidate_id=cand.candidate_id,
@@ -97,6 +226,15 @@ class ReconciliationOrchestrator:
         eligible_decisions, rejected_decisions = self.guard_service.filter_jobs(cand_profile, elig_jobs)
         eligible_pairs = [(d.job_id, job_by_id[d.job_id].employer_id) for d in eligible_decisions]
 
+        # Pinned caliber resolution: an explicit pin wins; otherwise the version active
+        # at the reference timestamp governs the whole batch deterministically.
+        taxonomy_version, taxonomy_fingerprint = self._resolve_caliber(request)
+        input_fingerprint = self._compute_input_fingerprint(
+            request=request,
+            application_history=history_list,
+            taxonomy_version=taxonomy_version,
+        )
+
         skill_queries = [
             SkillAlignmentQuery(
                 candidate_id=cand.candidate_id,
@@ -108,7 +246,16 @@ class ReconciliationOrchestrator:
             )
             for job_id, _ in eligible_pairs
         ]
-        skill_scores = self.skill_service.align_batch(skill_queries, history=application_history)
+        if self.skill_service.is_versioned:
+            skill_scores, resolution = self.skill_service.align_batch_versioned(
+                skill_queries,
+                history=history_list,
+                pinned_version_id=taxonomy_version,
+            )
+            taxonomy_version = resolution.version_id
+            taxonomy_fingerprint = resolution.fingerprint
+        else:
+            skill_scores = self.skill_service.align_batch(skill_queries, history=history_list)
         leaked_filtered = max((s.leaked_records_filtered for s in skill_scores.values()), default=0)
 
         bilateral_inputs = [
@@ -157,10 +304,34 @@ class ReconciliationOrchestrator:
             [slot.job_id for slot in slate_result.slots],
         )
 
-        impressions_written = 0
-        quota_consumed: dict[str, int] = {}
-
         if request.commit_state:
+            # Drift guard runs before any WAL mutation so a rejected re-run leaves
+            # M4/M5/M7 untouched and already-deducted quotas/exposures stay consistent.
+            existing = self._guard_against_caliber_drift(
+                slate_id=slate_id,
+                taxonomy_version=taxonomy_version,
+                taxonomy_fingerprint=taxonomy_fingerprint,
+                input_fingerprint=input_fingerprint,
+            )
+            if existing is not None:
+                # Idempotent replay of an identical batch: no new impressions, no extra
+                # quota deduction, no audit mutation — the frozen issuance is returned.
+                return SlateIssuanceOutcome(
+                    slate_id=slate_id,
+                    candidate_id=cand.candidate_id,
+                    issued_ts=request.reference_ts,
+                    slate=slate_result.to_dict(),
+                    rejected_jobs=tuple(dec.to_dict() for dec in rejected_decisions),
+                    ood_flagged_jobs=ood_flagged,
+                    leaked_history_filtered=leaked_filtered,
+                    impressions_written=0,
+                    quota_slots_consumed={},
+                    committed=True,
+                    taxonomy_version=taxonomy_version,
+                    taxonomy_fingerprint=taxonomy_fingerprint,
+                    input_fingerprint=input_fingerprint,
+                )
+
             # 1. Propagate impressions into M4 fatigue tracker
             impression_events = [
                 ExposureEventRecord(
@@ -189,7 +360,13 @@ class ReconciliationOrchestrator:
                 slate_result=slate_result,
                 ood_flagged_count=len(ood_flagged),
                 coldstart_consumed=sum(quota_consumed.values()),
+                taxonomy_version=taxonomy_version,
+                taxonomy_fingerprint=taxonomy_fingerprint,
+                input_fingerprint=input_fingerprint,
             )
+        else:
+            impressions_written = 0
+            quota_consumed = {}
 
         return SlateIssuanceOutcome(
             slate_id=slate_id,
@@ -202,6 +379,9 @@ class ReconciliationOrchestrator:
             impressions_written=impressions_written,
             quota_slots_consumed=quota_consumed,
             committed=request.commit_state,
+            taxonomy_version=taxonomy_version,
+            taxonomy_fingerprint=taxonomy_fingerprint,
+            input_fingerprint=input_fingerprint,
         )
 
     def _persist_slate_audit(
@@ -211,14 +391,18 @@ class ReconciliationOrchestrator:
         slate_result: RerankSlateResult,
         ood_flagged_count: int,
         coldstart_consumed: int,
+        taxonomy_version: str,
+        taxonomy_fingerprint: str,
+        input_fingerprint: str,
     ) -> None:
         with self.db.transaction() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO slate_issuances (
                     slate_id, candidate_id, issued_ts, requested_k, returned_k,
-                    eligible_count, coldstart_slots_used, ood_flagged_count, metrics_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    eligible_count, coldstart_slots_used, ood_flagged_count, metrics_json,
+                    taxonomy_version, taxonomy_fingerprint, input_fingerprint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     slate_id,
@@ -230,6 +414,9 @@ class ReconciliationOrchestrator:
                     int(coldstart_consumed),
                     int(ood_flagged_count),
                     json.dumps(slate_result.metrics.to_dict(), sort_keys=True),
+                    taxonomy_version,
+                    taxonomy_fingerprint,
+                    input_fingerprint,
                 ),
             )
             conn.execute("DELETE FROM slate_slot_audits WHERE slate_id = ?", (slate_id,))
@@ -237,8 +424,9 @@ class ReconciliationOrchestrator:
                 """
                 INSERT INTO slate_slot_audits (
                     slate_id, rank_position, job_id, employer_id,
-                    bilateral_prob, fatigue_multiplier, quota_boosted, rrf_score
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    bilateral_prob, fatigue_multiplier, quota_boosted, rrf_score,
+                    taxonomy_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -250,6 +438,7 @@ class ReconciliationOrchestrator:
                         slot.fatigue_multiplier,
                         1 if slot.quota_boosted else 0,
                         slot.rrf_score,
+                        taxonomy_version,
                     )
                     for slot in slate_result.slots
                 ],
@@ -281,6 +470,14 @@ class ReconciliationOrchestrator:
                 WHERE slate_id != '' AND event_type = 'impression'
                 """
             ).fetchone()
+            caliber_row = conn.execute(
+                """
+                SELECT COUNT(*) AS caliber_mismatches
+                FROM slate_slot_audits a
+                JOIN slate_issuances s ON s.slate_id = a.slate_id
+                WHERE a.taxonomy_version != s.taxonomy_version
+                """
+            ).fetchone()
 
         total_slates = int(iss_row["slates"])
         returned_sum = int(iss_row["returned_sum"])
@@ -288,6 +485,7 @@ class ReconciliationOrchestrator:
         total_audits = int(audit_row["audits"])
         boosted_audits = int(audit_row["boosted_audits"])
         linked_imps = int(imp_row["linked_imps"])
+        caliber_mismatches = int(caliber_row["caliber_mismatches"])
 
         quota_status = self.quota_service.get_ledger_status()
 
@@ -303,6 +501,8 @@ class ReconciliationOrchestrator:
             discrepancies.append(f"boosted_audits({boosted_audits})!=coldstart_slots_used({cold_used_sum})")
         if quota_status.total_delivered_slots + quota_status.total_remaining_slots != quota_status.total_target_slots:
             discrepancies.append("quota_delivered+remaining!=quota_target")
+        if caliber_mismatches != 0:
+            discrepancies.append(f"slot_audits_taxonomy_mismatch({caliber_mismatches})")
 
         return ReconciliationAuditReport(
             consistent=not discrepancies,

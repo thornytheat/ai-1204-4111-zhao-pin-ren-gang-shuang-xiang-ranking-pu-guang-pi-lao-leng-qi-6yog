@@ -32,6 +32,9 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/quota", "summary": "Inspect cold-start guaranteed quota ledger status"},
     {"method": "POST", "path": "/api/quota", "summary": "Allocate conserved cold-start batch budget via Hamilton method"},
     {"method": "GET", "path": "/api/reconcile", "summary": "Reconcile slate ledger, fatigue impressions, and quota balances"},
+    {"method": "GET", "path": "/api/taxonomy/versions", "summary": "List frozen skill taxonomy caliber versions and fingerprints"},
+    {"method": "GET", "path": "/api/taxonomy/audit", "summary": "Reconcile issued slates against their pinned taxonomy calibers"},
+    {"method": "GET", "path": "/api/slates", "summary": "List issued slates with pinned taxonomy version and fingerprints"},
 )
 
 
@@ -68,6 +71,22 @@ def handle_request(
         report = service.reconcile_ledger()
         return (HTTPStatus.OK, report.to_dict())
 
+    if verb == "GET" and path == "/api/taxonomy/versions":
+        return (
+            HTTPStatus.OK,
+            {
+                "current_version": service.skill_service.registry.current_version_id,
+                "is_versioned": service.skill_service.is_versioned,
+                "versions": service.list_taxonomy_versions(),
+            },
+        )
+
+    if verb == "GET" and path == "/api/taxonomy/audit":
+        return (HTTPStatus.OK, service.caliber_audit_report())
+
+    if verb == "GET" and path == "/api/slates":
+        return (HTTPStatus.OK, {"slates": service.list_slate_history(limit=50)})
+
     if verb == "POST" and path in {"/api/rerank", "/api/exposure/record", "/api/quota"}:
         try:
             payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
@@ -98,6 +117,7 @@ def _handle_rerank(service: MatchOutcomeLedgerService, payload: dict[str, Any]) 
     top_k = int(payload.get("top_k", 5))
     commit_state = bool(payload.get("commit_state", True))
     slate_id = payload.get("slate_id")
+    pinned_version = payload.get("pinned_taxonomy_version")
 
     history = [
         HistoricalApplicationRecord(
@@ -119,6 +139,7 @@ def _handle_rerank(service: MatchOutcomeLedgerService, payload: dict[str, Any]) 
             top_k=top_k,
             commit_state=commit_state,
             slate_id=str(slate_id) if slate_id else None,
+            pinned_taxonomy_version=str(pinned_version) if pinned_version else None,
         ),
         application_history=history,
     )

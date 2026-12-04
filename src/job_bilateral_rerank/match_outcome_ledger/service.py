@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Iterable
 
 from job_bilateral_rerank.core.bilateral_db import BilateralDatabase, load_policy_config
@@ -49,6 +50,7 @@ class MatchOutcomeLedgerService:
             quota_service=self.quota_service,
             rerank_service=self.rerank_service,
         )
+        self._register_taxonomy_versions()
 
     @classmethod
     def from_paths(
@@ -59,6 +61,37 @@ class MatchOutcomeLedgerService:
         db = BilateralDatabase(db_path)
         config = load_policy_config(policy_path)
         return cls(db=db, policy_config=config)
+
+    def _register_taxonomy_versions(self) -> None:
+        """Freeze every configured taxonomy version into the WAL registry (immutable upsert)."""
+        now_ts = time.time()
+        with self.db.transaction() as conn:
+            for version in self.skill_service.registry.versions:
+                fingerprint = self.skill_service.caliber_fingerprint(version.version_id)
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO taxonomy_version_registry
+                        (version_id, effective_ts, content_fingerprint, description, registered_ts)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        version.version_id,
+                        float(version.effective_ts),
+                        fingerprint,
+                        version.description,
+                        now_ts,
+                    ),
+                )
+                # A version_id is immutable: if content changed under the same id, refuse.
+                row = conn.execute(
+                    "SELECT content_fingerprint FROM taxonomy_version_registry WHERE version_id = ?",
+                    (version.version_id,),
+                ).fetchone()
+                if row is not None and str(row["content_fingerprint"]) != fingerprint:
+                    raise RuntimeError(
+                        f"Taxonomy version '{version.version_id}' content fingerprint conflicts "
+                        "with the frozen registry entry; version content is immutable"
+                    )
 
     def recommend_and_commit(
         self,
@@ -85,7 +118,8 @@ class MatchOutcomeLedgerService:
             rows = conn.execute(
                 """
                 SELECT slate_id, candidate_id, issued_ts, requested_k, returned_k,
-                       eligible_count, coldstart_slots_used, ood_flagged_count, metrics_json
+                       eligible_count, coldstart_slots_used, ood_flagged_count, metrics_json,
+                       taxonomy_version, taxonomy_fingerprint, input_fingerprint
                 FROM slate_issuances
                 ORDER BY issued_ts DESC, slate_id DESC
                 LIMIT ?
@@ -105,6 +139,116 @@ class MatchOutcomeLedgerService:
                     "coldstart_slots_used": int(row["coldstart_slots_used"]),
                     "ood_flagged_count": int(row["ood_flagged_count"]),
                     "metrics": json.loads(str(row["metrics_json"])),
+                    "taxonomy_version": str(row["taxonomy_version"]),
+                    "taxonomy_fingerprint": str(row["taxonomy_fingerprint"]),
+                    "input_fingerprint": str(row["input_fingerprint"]),
                 }
             )
         return result
+
+    def list_taxonomy_versions(self) -> list[dict[str, Any]]:
+        """Return the frozen taxonomy caliber registry rows for audit."""
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT version_id, effective_ts, content_fingerprint, description, registered_ts
+                FROM taxonomy_version_registry
+                ORDER BY effective_ts ASC, version_id ASC
+                """
+            ).fetchall()
+        return [
+            {
+                "version_id": str(row["version_id"]),
+                "effective_ts": float(row["effective_ts"]),
+                "content_fingerprint": str(row["content_fingerprint"]),
+                "description": str(row["description"]),
+                "registered_ts": float(row["registered_ts"]),
+            }
+            for row in rows
+        ]
+
+    def caliber_audit_report(self) -> dict[str, Any]:
+        """Cross-slate caliber reconciliation: verify every slate/slot stays on its pinned version."""
+        with self.db.transaction() as conn:
+            slate_rows = conn.execute(
+                """
+                SELECT taxonomy_version,
+                       COUNT(*) AS slate_count,
+                       COALESCE(SUM(returned_k), 0) AS slot_count
+                FROM slate_issuances
+                GROUP BY taxonomy_version
+                ORDER BY taxonomy_version
+                """
+            ).fetchall()
+            slot_rows = conn.execute(
+                """
+                SELECT taxonomy_version, COUNT(*) AS slot_count
+                FROM slate_slot_audits
+                GROUP BY taxonomy_version
+                ORDER BY taxonomy_version
+                """
+            ).fetchall()
+            drift_rows = conn.execute(
+                """
+                SELECT s.slate_id, s.taxonomy_version AS slate_version,
+                       a.rank_position, a.job_id, a.taxonomy_version AS slot_version
+                FROM slate_issuances s
+                JOIN slate_slot_audits a ON a.slate_id = s.slate_id
+                WHERE s.taxonomy_version != a.taxonomy_version
+                ORDER BY s.slate_id, a.rank_position
+                """
+            ).fetchall()
+            fingerprint_rows = conn.execute(
+                """
+                SELECT DISTINCT taxonomy_version, taxonomy_fingerprint
+                FROM slate_issuances
+                ORDER BY taxonomy_version
+                """
+            ).fetchall()
+            job_caliber_rows = conn.execute(
+                """
+                SELECT a.job_id,
+                       GROUP_CONCAT(DISTINCT a.taxonomy_version) AS calibers,
+                       COUNT(DISTINCT a.taxonomy_version) AS caliber_count
+                FROM slate_slot_audits a
+                GROUP BY a.job_id
+                HAVING caliber_count > 1
+                ORDER BY a.job_id
+                """
+            ).fetchall()
+
+        frozen = {item["version_id"]: item["content_fingerprint"] for item in self.list_taxonomy_versions()}
+        fingerprint_drift: list[str] = []
+        for row in fingerprint_rows:
+            version_id = str(row["taxonomy_version"])
+            fingerprint = str(row["taxonomy_fingerprint"])
+            if version_id in frozen and frozen[version_id] != fingerprint:
+                fingerprint_drift.append(version_id)
+
+        return {
+            "consistent": not drift_rows and not fingerprint_drift,
+            "slates_by_caliber": [
+                {
+                    "taxonomy_version": str(row["taxonomy_version"]),
+                    "slate_count": int(row["slate_count"]),
+                    "slot_count": int(row["slot_count"]),
+                }
+                for row in slate_rows
+            ],
+            "slots_by_caliber": [
+                {
+                    "taxonomy_version": str(row["taxonomy_version"]),
+                    "slot_count": int(row["slot_count"]),
+                }
+                for row in slot_rows
+            ],
+            "slot_caliber_drift_count": len(drift_rows),
+            "fingerprint_drift_versions": fingerprint_drift,
+            "jobs_ranked_under_multiple_calibers": [
+                {
+                    "job_id": str(row["job_id"]),
+                    "calibers": str(row["calibers"]).split(","),
+                }
+                for row in job_caliber_rows
+            ],
+        }

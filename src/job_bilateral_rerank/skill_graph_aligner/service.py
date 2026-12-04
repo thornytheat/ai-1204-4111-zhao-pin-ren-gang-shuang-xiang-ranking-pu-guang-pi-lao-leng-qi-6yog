@@ -1,4 +1,14 @@
-"""Public service facade for M1 skill graph alignment."""
+"""Public service facade for M1 skill graph alignment.
+
+Supports two operating modes:
+
+* Legacy mode (single implicit taxonomy version): the original leakage-free
+  IDF and taxonomy alignment behavior, byte-compatible with prior releases.
+* Versioned mode (``taxonomy_versions`` present in config): temporal caliber
+  resolution.  Each historical event is interpreted under the version active
+  at its own timestamp; each scoring query runs against a pinned version so
+  already-issued slates remain locked to the caliber they were issued under.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +24,17 @@ from job_bilateral_rerank.skill_graph_aligner.taxonomy_idf_engine import (
     TaxonomyIdfEngine,
     normalize_skill_token,
 )
+from job_bilateral_rerank.skill_graph_aligner.version_registry import (
+    TaxonomyVersionRegistry,
+)
+from job_bilateral_rerank.skill_graph_aligner.versioned_idf_engine import (
+    VersionedIdfSnapshot,
+    VersionedTaxonomyIdfEngine,
+)
+from job_bilateral_rerank.skill_graph_aligner.versioned_taxonomy import (
+    TaxonomyVersion,
+    VersionResolution,
+)
 
 
 class SkillGraphAlignerService:
@@ -22,12 +43,174 @@ class SkillGraphAlignerService:
     def __init__(self, policy: TaxonomyPolicy) -> None:
         self.policy = policy
         self._engine = TaxonomyIdfEngine(policy)
+        self._registry: TaxonomyVersionRegistry | None = None
+        self._versioned_engine: VersionedTaxonomyIdfEngine | None = None
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "SkillGraphAlignerService":
-        taxonomy_cfg = config.get("taxonomy", config)
-        return cls(TaxonomyPolicy.from_dict(taxonomy_cfg))
+        registry = TaxonomyVersionRegistry.from_config(config)
+        # The legacy engine keeps the earliest caliber to preserve old behavior.
+        service = cls(registry.versions[0].policy)
+        if len(registry.versions) > 1 or "taxonomy_versions" in config:
+            service._registry = registry
+            service._versioned_engine = VersionedTaxonomyIdfEngine(registry)
+        else:
+            service._registry = registry
+        return service
 
+    # ------------------------------------------------------------------
+    # Versioned caliber accessors
+    # ------------------------------------------------------------------
+    @property
+    def registry(self) -> TaxonomyVersionRegistry:
+        if self._registry is None:
+            raise RuntimeError("Taxonomy version registry has not been initialized")
+        return self._registry
+
+    @property
+    def is_versioned(self) -> bool:
+        return self._versioned_engine is not None
+
+    def resolve_caliber(self, reference_ts: float) -> VersionResolution:
+        """Resolve which immutable taxonomy caliber applies at a timestamp."""
+        return self.registry.resolve(reference_ts)
+
+    def get_version(self, version_id: str) -> TaxonomyVersion:
+        return self.registry.get(version_id)
+
+    def caliber_fingerprint(self, version_id: str) -> str:
+        return self.registry.fingerprint(version_id)
+
+    def build_versioned_idf_snapshot(
+        self,
+        history: Iterable[HistoricalApplicationRecord],
+        reference_ts: float,
+    ) -> VersionedIdfSnapshot:
+        """Materialize per-version IDF tables with temporal event assignment."""
+        if self._versioned_engine is None:
+            raise RuntimeError("Versioned IDF snapshot requires a multi-version taxonomy config")
+        return self._versioned_engine.build_snapshot(history=history, reference_ts=reference_ts)
+
+    def _canonicalize_query_under_version(
+        self,
+        version: TaxonomyVersion,
+        query: SkillAlignmentQuery,
+    ) -> SkillAlignmentQuery:
+        """Re-express a query's candidate/job skills in the pinned version's tokens."""
+        candidate_skills = {
+            version.canonicalize(skill): proficiency
+            for skill, proficiency in query.candidate_skills.items()
+            if str(skill).strip()
+        }
+        required = tuple(
+            dict.fromkeys(
+                version.canonicalize(skill)
+                for skill in query.required_skills
+                if str(skill).strip()
+            )
+        )
+        preferred = tuple(
+            dict.fromkeys(
+                version.canonicalize(skill)
+                for skill in query.preferred_skills
+                if str(skill).strip()
+                and version.canonicalize(skill) not in required
+            )
+        )
+        return SkillAlignmentQuery(
+            candidate_id=query.candidate_id,
+            job_id=query.job_id,
+            candidate_skills=candidate_skills,
+            required_skills=required,
+            preferred_skills=preferred,
+            reference_ts=query.reference_ts,
+        )
+
+    def align_pair_pinned(
+        self,
+        query: SkillAlignmentQuery,
+        version_id: str,
+        history: Iterable[HistoricalApplicationRecord] = (),
+    ) -> SkillAlignmentScore:
+        """Score one pair locked to an explicit, immutable taxonomy version."""
+        if self._versioned_engine is None:
+            return self.align_pair(query, history=history)
+        version = self.registry.get(version_id)
+        snapshot = self._versioned_engine.build_snapshot(
+            history=history,
+            reference_ts=query.reference_ts,
+        )
+        table = snapshot.table_for(version_id)
+        engine = self._versioned_engine.engine_for(version_id)
+        pinned_query = self._canonicalize_query_under_version(version, query)
+        score = engine.score_query(
+            query=pinned_query,
+            idf_table=table.idf_table,
+            corpus_size=table.corpus_size,
+            leaked_filtered=snapshot.leaked_records_filtered,
+        )
+        return SkillAlignmentScore(
+            candidate_id=score.candidate_id,
+            job_id=score.job_id,
+            alignment_score=score.alignment_score,
+            required_coverage=score.required_coverage,
+            preferred_coverage=score.preferred_coverage,
+            matched_exact=score.matched_exact,
+            matched_taxonomy=score.matched_taxonomy,
+            missing_required=score.missing_required,
+            leaked_records_filtered=score.leaked_records_filtered,
+            idf_corpus_size=score.idf_corpus_size,
+        )
+
+    def align_batch_versioned(
+        self,
+        queries: Iterable[SkillAlignmentQuery],
+        history: Iterable[HistoricalApplicationRecord] = (),
+        pinned_version_id: str | None = None,
+    ) -> tuple[dict[str, SkillAlignmentScore], VersionResolution]:
+        """Score a batch under one resolved/pinned caliber and report the resolution."""
+        if self._versioned_engine is None:
+            queries_list = list(queries)
+            resolution = self.registry.resolve(
+                queries_list[0].reference_ts if queries_list else 0.0
+            )
+            return self.align_batch(queries_list, history=history), resolution
+
+        queries_list = list(queries)
+        reference_ts = queries_list[0].reference_ts if queries_list else 0.0
+        if pinned_version_id is not None:
+            version = self.registry.get(pinned_version_id)
+            resolution = VersionResolution(
+                version_id=version.version_id,
+                effective_ts=version.effective_ts,
+                fingerprint=self.registry.fingerprint(version.version_id),
+                is_legacy_fallback=False,
+            )
+        else:
+            resolution = self.registry.resolve(reference_ts)
+            version = self.registry.get(resolution.version_id)
+
+        snapshot = self._versioned_engine.build_snapshot(
+            history=history,
+            reference_ts=reference_ts,
+        )
+        table = snapshot.table_for(version.version_id)
+        engine = self._versioned_engine.engine_for(version.version_id)
+
+        results: dict[str, SkillAlignmentScore] = {}
+        for query in queries_list:
+            pinned_query = self._canonicalize_query_under_version(version, query)
+            results[query.job_id] = engine.score_query(
+                query=pinned_query,
+                idf_table=table.idf_table,
+                corpus_size=table.corpus_size,
+                leaked_filtered=snapshot.leaked_records_filtered,
+            )
+        return results, resolution
+
+    # ------------------------------------------------------------------
+    # Legacy API (unchanged behavior)
+    # ------------------------------------------------------------------
     def build_idf_snapshot(
         self,
         history: Iterable[HistoricalApplicationRecord],
